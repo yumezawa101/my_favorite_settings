@@ -1,0 +1,208 @@
+#!/usr/bin/env bash
+# このパソコン上で Claude Code のセッションを並行して立てる。
+# tmux の中で動かすので、ターミナルを閉じても作業は生き残り、後から合流できる。
+set -euo pipefail
+
+die() { echo "error: $*" >&2; exit 1; }
+
+PREFIX="${CLAUDE_SESSION_PREFIX:-cc}"
+# save / restore が使う一覧。1行1セッションで「名前<TAB>ディレクトリ<TAB>continue」。
+CONF="${CLAUDE_SESSION_CONF:-$HOME/.config/claude-sessions.tsv}"
+
+command -v tmux >/dev/null 2>&1 || die "tmux が無い"
+CLAUDE_BIN="$(command -v claude || echo "$HOME/.local/bin/claude")"
+[ -x "$CLAUDE_BIN" ] || die "claude が見つからない"
+
+# セッション名は tmux に渡すので、扱いにくい文字を弾く。
+# tmux はセッション名の . と : を特別扱いするため、これらも許可しない。
+valid_name() {
+  case "$1" in
+    ''|*[!A-Za-z0-9_-]*) die "セッション名は英数字・ハイフン・アンダースコアのみ: '$1'" ;;
+  esac
+}
+
+exists() { tmux has-session -t "=$1" 2>/dev/null; }
+
+# 使われていない名前を探す（cc-1, cc-2, ...）
+auto_name() {
+  local i=1
+  while exists "${PREFIX}-${i}"; do i=$((i + 1)); done
+  echo "${PREFIX}-${i}"
+}
+
+# セッションを作る。claude が終了してもシェルに落ちるだけで、セッションは残す。
+# 第3引数に continue を渡すと、そのディレクトリの直前の会話を引き継いで起動する。
+# 会話の履歴が無いと --continue は失敗するので、素の起動に落とす。
+create() {
+  local name="$1" dir="$2" mode="${3:-}" cmd
+  [ -d "$dir" ] || die "ディレクトリが無い: $dir"
+  if [ "$mode" = continue ]; then
+    cmd="$CLAUDE_BIN --continue || $CLAUDE_BIN || true"
+  else
+    cmd="$CLAUDE_BIN || true"
+  fi
+  tmux new-session -d -s "$name" -c "$dir" \
+    "$cmd; exec ${SHELL:-/bin/bash} -l"
+  conf_add "$name" "$dir" "$mode"
+  echo "作成: $name  (cwd: $dir)${mode:+  [$mode]}"
+}
+
+# CONF への追記と削除。作ったものが再起動後に戻るよう、new/bg/kill から自動で呼ぶ。
+conf_add() {
+  local name="$1" dir="$2" mode="${3:-}"
+  mkdir -p "$(dirname "$CONF")"
+  touch "$CONF"
+  awk -F'\t' -v n="$name" '$1 == n { found = 1 } END { exit !found }' "$CONF" && return 0
+  printf '%s\t%s\t%s\n' "$name" "$dir" "$mode" >>"$CONF"
+}
+
+conf_del() {
+  local name="$1" tmp
+  [ -f "$CONF" ] || return 0
+  tmp="$(mktemp)"
+  awk -F'\t' -v n="$name" '$1 != n' "$CONF" >"$tmp"
+  mv "$tmp" "$CONF"
+}
+
+# 今あるセッションを CONF に書き出す。continue 指定は既存の記述から引き継ぐ。
+save_list() {
+  local tmp name dir mode
+  tmp="$(mktemp)"
+  if tmux ls >/dev/null 2>&1; then
+    while IFS=$'\t' read -r name dir; do
+      mode=""
+      if [ -f "$CONF" ]; then
+        mode="$(awk -F'\t' -v n="$name" '$1 == n { print $3 }' "$CONF" | head -1)"
+      fi
+      printf '%s\t%s\t%s\n' "$name" "$dir" "$mode" >>"$tmp"
+      echo "記録: $name  (cwd: $dir)${mode:+  [$mode]}"
+    done < <(tmux list-sessions -F '#{session_name}	#{session_path}')
+  fi
+  mkdir -p "$(dirname "$CONF")"
+  mv "$tmp" "$CONF"
+  echo "保存先: $CONF"
+}
+
+# CONF にあって今立っていないセッションを作る。既にあるものは触らない。
+restore_list() {
+  local name dir mode made=0 kept=0
+  [ -f "$CONF" ] || { echo "一覧が無い: $CONF（claude-session save で作る）"; return 0; }
+  while IFS=$'\t' read -r name dir mode || [ -n "$name" ]; do
+    case "$name" in ''|'#'*) continue ;; esac
+    if exists "$name"; then
+      kept=$((kept + 1))
+      continue
+    fi
+    if [ ! -d "$dir" ]; then
+      echo "飛ばした: $name（ディレクトリが無い: $dir）" >&2
+      continue
+    fi
+    create "$name" "$dir" "$mode"
+    made=$((made + 1))
+  done <"$CONF"
+  echo "復元 $made 件 / 稼働中のまま $kept 件"
+}
+
+# 既に tmux の中にいる場合、attach は入れ子になって壊れるので switch-client を使う。
+connect() {
+  local name="$1"
+  if [ -n "${TMUX:-}" ]; then
+    tmux switch-client -t "=$name"
+    return
+  fi
+  # 端末が無い場所（Claude Code の ! 実行、cron、パイプ経由など）では attach できない。
+  # "open terminal failed" で終わると原因が分からないので、案内を出して正常終了する。
+  if [ ! -t 0 ] || [ ! -t 1 ]; then
+    cat >&2 <<EOS
+端末が無いため、このセッションには入れなかった（作成は完了している）。
+通常のターミナルを開いて、次を実行すること:
+
+  claude-session attach $name
+EOS
+    return
+  fi
+  exec tmux attach-session -t "=$name"
+}
+
+case "${1:-ls}" in
+  new)
+    name="${2:-}"
+    if [ -z "$name" ]; then
+      name=$(auto_name)
+    else
+      valid_name "$name"
+    fi
+    dir="${3:-$PWD}"
+    if exists "$name"; then
+      echo "既にあるので合流する: $name"
+    else
+      create "$name" "$dir"
+    fi
+    connect "$name"
+    ;;
+  bg)
+    # 作るだけで接続しない。裏で走らせておきたい時用。
+    name="${2:-}"
+    if [ -z "$name" ]; then
+      name=$(auto_name)
+    else
+      valid_name "$name"
+    fi
+    dir="${3:-$PWD}"
+    exists "$name" && die "同名のセッションが既にある: $name"
+    create "$name" "$dir" "${4:-}"
+    echo "合流するには: claude-session attach $name"
+    ;;
+  save)
+    # 今の構成を覚えさせる。再起動後に restore で同じ顔ぶれが戻る。
+    save_list
+    ;;
+  restore)
+    # Windows のログオン時タスクから呼ばれる入口。何度叩いても二重に作らない。
+    restore_list
+    ;;
+  attach|a)
+    name="${2:-}"
+    [ -n "$name" ] || die "セッション名を指定すること"
+    valid_name "$name"
+    exists "$name" || die "そのセッションは無い: $name"
+    connect "$name"
+    ;;
+  ls|list)
+    if tmux ls >/dev/null 2>&1; then
+      # 各セッションの作業ディレクトリも出す。どれが何か分からなくなるため。
+      # pane_current_path は list-sessions では現在のクライアント側を指してしまい、
+      # 全セッションが同じディレクトリに見える。session_path を使うこと。
+      tmux list-sessions -F '#{session_name}	#{session_windows}win	#{?session_attached,接続中,未接続}	#{session_path}'
+    else
+      echo "(セッションなし)"
+    fi
+    ;;
+  kill|k)
+    name="${2:-}"
+    [ -n "$name" ] || die "セッション名を指定すること"
+    valid_name "$name"
+    exists "$name" || die "そのセッションは無い: $name"
+    tmux kill-session -t "=$name"
+    conf_del "$name"
+    echo "終了した: $name"
+    ;;
+  *)
+    cat <<'EOS'
+使い方: claude-session <command>
+
+  new [name] [dir]   セッションを作って入る（name 省略で自動採番、dir 省略で現在地）
+  bg  [name] [dir] [continue]
+                     セッションを作るだけ（接続しない）
+                     continue を付けると直前の会話を引き継いで起動する
+  attach <name>      既存セッションに合流
+  ls                 セッション一覧（既定）
+  kill <name>        セッションを終了
+  save               今のセッション構成を ~/.config/claude-sessions.tsv に保存
+  restore            保存した構成のうち、立っていないものを作る（再起動時用）
+
+tmux の中にいる時は attach ではなく switch-client で切り替わる。
+セッションから抜けるには Ctrl-b d（切断。作業は残る）。
+EOS
+    ;;
+esac

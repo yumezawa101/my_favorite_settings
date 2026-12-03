@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# WezTerm の各ペインを tmux のセッションで包む（~/.wezterm.lua から呼ばれる）。
+# WezTerm を閉じてもシェルや中で動くプログラムは tmux の中で生き続け、
+# 次に WezTerm を起動したときに同じセッションへつなぎ直せる。
+#
+#   wezterm-tmux                   新しいセッションを作って入る（現在地で開始）
+#   wezterm-tmux attach <name>     <name> に入る。無ければ新しいセッションを作る
+#   wezterm-tmux gc [<name>...]    WezTerm が作ったセッション（wez-）のうち、
+#                                  どの端末からも見られておらず、<name> にも無いものを終了する
+#   wezterm-tmux announce <tty> <name>
+#                                  <tty> の端末（WezTerm）に、表示中のセッション名を知らせる
+#                                  （~/.tmux.conf のフックから呼ばれる）
+set -eu
+
+PREFIX="wez-"
+
+# WezTerm のユーザー変数 wez_tmux にセッション名を入れる。WezTerm はこれを見て、
+# どのタブがどのセッションを表示しているかを記録し、再起動時に復元する。
+announce() {
+  local tty="$1" name="$2"
+  [ -w "$tty" ] || return 0
+  printf '\033]1337;SetUserVar=wez_tmux=%s\007' "$(printf %s "$name" | base64 -w0)" >"$tty"
+}
+
+new_session() {
+  local name
+  name="${PREFIX}$(date +%Y%m%d-%H%M%S)-$$"
+  exec tmux new-session -s "$name"
+}
+
+case "${1:-new}" in
+  new)
+    new_session
+    ;;
+  attach)
+    name="${2:-}"
+    if [ -n "$name" ] && tmux has-session -t "=$name" 2>/dev/null; then
+      exec tmux attach-session -t "=$name"
+    fi
+    new_session
+    ;;
+  gc)
+    shift
+    tmux list-sessions -F '#{session_name} #{session_attached}' 2>/dev/null |
+      while read -r name attached; do
+        case "$name" in "$PREFIX"*) ;; *) continue ;; esac
+        [ "$attached" = 0 ] || continue
+        for keep in "$@"; do
+          [ "$name" = "$keep" ] && continue 2
+        done
+        tmux kill-session -t "=$name"
+      done
+    ;;
+  announce)
+    announce "$2" "$3"
+    ;;
+  *)
+    sed -n '2,14p' "$0" >&2
+    exit 2
+    ;;
+esac
