@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# この設定（WezTerm + tmux + Claude Code の通知）を、WSL の中から入れる。
+# この設定（WezTerm + tmux + Claude Code）を、WSL の中から入れる。
 # 何度実行してもよい。置き換える前のファイルは <元の名前>.bak-<日時> に残す。
 #
 #   ./install.sh
@@ -8,8 +8,12 @@
 #   ~/.tmux.conf                      → tmux/tmux.conf へのリンク
 #   ~/.local/bin/wezterm-tmux         → bin/wezterm-tmux へのリンク
 #   ~/.local/bin/claude-session       → bin/claude-session へのリンク
-#   ~/.claude/hooks/claude-notify.py  → claude/hooks/claude-notify.py へのリンク
-#   ~/.claude/settings.json           ← claude/settings-hooks.json の hooks を足す（無いものだけ）
+#   ~/.claude/CLAUDE.md               → claude/CLAUDE.md へのリンク
+#   ~/.claude/hooks/*, ~/.claude/skills/*/*
+#                                     → claude/hooks, claude/skills の各ファイルへのリンク
+#   ~/.claude/settings.json           ← claude/settings.json を反映する
+#                                       （hooks 以外の項目は上書き、hooks は無いものだけ足す。
+#                                        ここに無い項目は、その端末の値のまま残す）
 #   %USERPROFILE%\.wezterm.lua        ← このリポジトリの wezterm/wezterm.lua を読み込む小さなファイルを作る
 #
 # 環境変数:
@@ -55,7 +59,12 @@ say "== WSL 側"
 link tmux/tmux.conf "$HOME/.tmux.conf"
 link bin/wezterm-tmux "$HOME/.local/bin/wezterm-tmux"
 link bin/claude-session "$HOME/.local/bin/claude-session"
-link claude/hooks/claude-notify.py "$HOME/.claude/hooks/claude-notify.py"
+link claude/CLAUDE.md "$HOME/.claude/CLAUDE.md"
+# skill はディレクトリごとではなく、ファイルごとにリンクする（Claude Code が確実に読めるように）
+while IFS= read -r -d '' f; do
+  rel="${f#"$REPO/"}"
+  link "$rel" "$HOME/.claude/${rel#claude/}"
+done < <(find "$REPO/claude/hooks" "$REPO/claude/skills" -type f ! -path '*/__pycache__/*' -print0 | sort -z)
 
 command -v tmux >/dev/null || warn "tmux がありません（sudo apt install tmux）"
 command -v python3 >/dev/null || die "python3 がありません（sudo apt install python3）"
@@ -64,16 +73,23 @@ case ":$PATH:" in
   *) warn "~/.local/bin が PATH にありません。claude-session を使うなら PATH に足してください" ;;
 esac
 
-say "== Claude Code の通知フック"
-python3 - "$REPO/claude/settings-hooks.json" "$HOME/.claude/settings.json" "$STAMP" <<'EOF'
+say "== Claude Code の設定（settings.json）"
+python3 - "$REPO/claude/settings.json" "$HOME/.claude/settings.json" "$STAMP" <<'EOF'
 import json, shutil, sys
 from pathlib import Path
 
-snippet_path, settings_path, stamp = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
-snippet = json.loads(snippet_path.read_text())["hooks"]
+repo_path, settings_path, stamp = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
+repo = json.loads(repo_path.read_text())
 settings = json.loads(settings_path.read_text()) if settings_path.exists() else {}
-hooks = settings.setdefault("hooks", {})
 
+# hooks 以外は、リポジトリの値で上書きする
+changed = [key for key, value in repo.items() if key != "hooks" and settings.get(key) != value]
+for key in changed:
+    settings[key] = repo[key]
+
+# hooks は、まだ登録されていないコマンドだけ足す（その端末で足した hooks は消さない）
+snippet = repo.get("hooks", {})
+hooks = settings.setdefault("hooks", {})
 added = 0
 for event, groups in snippet.items():
     current = hooks.setdefault(event, [])
@@ -85,15 +101,19 @@ for event, groups in snippet.items():
             known.update(h["command"] for h in missing)
             added += len(missing)
 
-if added == 0:
-    print("そのまま: すべて登録済み")
+if changed:
+    print(f"上書き: {', '.join(changed)}")
+if added:
+    print(f"hooks を追加: {added} 件")
+if not changed and not added:
+    print("そのまま: すべて反映済み")
 else:
     if settings_path.exists():
         shutil.copy2(settings_path, f"{settings_path}.bak-{stamp}")
         print(f"  控え: {settings_path}.bak-{stamp}")
     settings_path.parent.mkdir(parents=True, exist_ok=True)
     settings_path.write_text(json.dumps(settings, ensure_ascii=False, indent=2) + "\n")
-    print(f"追加: {added} 件 → {settings_path}（起動中の Claude Code には、次に起動したときから効く）")
+    print(f"書き込み: {settings_path}（起動中の Claude Code には、次に起動したときから効く）")
 EOF
 
 say "== Windows 側"
